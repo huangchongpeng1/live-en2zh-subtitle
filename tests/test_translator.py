@@ -7,46 +7,35 @@ from live_subtitle.translator import (
 )
 
 
-def test_free_web_translator_uses_edge_primary_and_caches():
-    auth_calls = 0
-    tr_calls = 0
+def test_free_web_translator_uses_clients5_primary_and_caches():
+    calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal auth_calls, tr_calls
-        url = str(request.url)
-        if "edge.microsoft.com/translate/auth" in url:
-            auth_calls += 1
-            return httpx.Response(200, text="fake.jwt.token")
-        if "api-edge.cognitive.microsofttranslator.com" in url:
-            tr_calls += 1
-            assert request.headers["Authorization"] == "Bearer fake.jwt.token"
-            return httpx.Response(
-                200,
-                json=[{"translations": [{"text": "你好世界", "to": "zh-Hans"}]}],
-            )
-        raise AssertionError(f"Unexpected URL: {url}")
+        nonlocal calls
+        calls += 1
+        assert "clients5.google.com" in str(request.url)
+        return httpx.Response(200, json=["你好世界"])
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     tr = FreeWebTranslator(client=client)
 
     assert tr.translate("Hello world") == "你好世界"
     assert tr.translate("Hello world") == "你好世界"
-    assert auth_calls == 1
-    assert tr_calls == 1  # second call served from cache
+    assert calls == 1
 
 
 def test_free_web_translator_falls_back_and_cools_down_rate_limited_provider():
-    edge_calls = 0
-    google_calls = 0
+    c5_calls = 0
+    gtx_calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal edge_calls, google_calls
+        nonlocal c5_calls, gtx_calls
         url = str(request.url)
-        if "edge.microsoft.com" in url or "microsofttranslator.com" in url:
-            edge_calls += 1
+        if "clients5.google.com" in url:
+            c5_calls += 1
             return httpx.Response(429, text="Too Many Requests")
         if "translate.googleapis.com" in url:
-            google_calls += 1
+            gtx_calls += 1
             return httpx.Response(
                 200,
                 json=[[["冷却测试成功", "Cooldown test", None, None, 10]], None, "en"],
@@ -58,15 +47,14 @@ def test_free_web_translator_falls_back_and_cools_down_rate_limited_provider():
 
     assert tr.translate("First line") == "冷却测试成功"
     assert tr.translate("Second line") == "冷却测试成功"
-    # Edge returned 429 on first line and should be skipped on second line due to cooldown
-    assert edge_calls == 1
-    assert google_calls == 2
+    assert c5_calls == 1
+    assert gtx_calls == 2
 
 
-def test_free_web_translator_falls_back_to_mymemory_when_edge_and_google_fail():
+def test_free_web_translator_falls_back_to_mymemory_when_google_endpoints_fail():
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        if "edge.microsoft.com" in url or "translate.googleapis.com" in url:
+        if "clients5.google.com" in url or "translate.googleapis.com" in url:
             return httpx.Response(503, text="Service Unavailable")
         if "api.mymemory.translated.net" in url:
             return httpx.Response(200, json={"responseData": {"translatedText": "测试备用翻译"}})

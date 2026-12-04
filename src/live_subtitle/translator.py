@@ -19,7 +19,7 @@ ContextPair = tuple[str, str]
 _DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     )
 }
 
@@ -35,7 +35,7 @@ class Translator(Protocol):
 
 
 class FreeWebTranslator:
-    """Zero-config EN->ZH translator: Microsoft Edge primary -> Google -> MyMemory with 429 cooldown."""
+    """Zero-config EN->ZH translator: Google Chrome-Ex -> Google GTX -> MyMemory with smart cooldown."""
 
     def __init__(
         self,
@@ -54,8 +54,6 @@ class FreeWebTranslator:
         self._cooldown_sec = cooldown_sec
         self._lock = threading.Lock()
         self._cooldown_until: dict[str, float] = {}
-        self._edge_token: str = ""
-        self._edge_token_expires_at: float = 0.0
 
     def _cache_get(self, key: str) -> Optional[str]:
         with self._lock:
@@ -80,49 +78,29 @@ class FreeWebTranslator:
         with self._lock:
             self._cooldown_until[provider] = time.monotonic() + dur
 
-    def _get_edge_token(self, force_refresh: bool = False) -> str:
-        now = time.monotonic()
-        with self._lock:
-            if not force_refresh and self._edge_token and now < self._edge_token_expires_at:
-                return self._edge_token
-
-        resp = self._client.get("https://edge.microsoft.com/translate/auth")
-        resp.raise_for_status()
-        token = resp.text.strip()
-        if not token:
-            raise RuntimeError("Empty Edge translate auth token")
-
-        with self._lock:
-            self._edge_token = token
-            # Edge JWT tokens are valid ~10 minutes; refresh after 7 minutes
-            self._edge_token_expires_at = time.monotonic() + 420.0
-        return token
-
-    def _translate_edge(self, text: str) -> str:
-        token = self._get_edge_token()
-        url = "https://api-edge.cognitive.microsofttranslator.com/translate"
-        params = {"from": "en", "to": "zh-Hans", "api-version": "3.0"}
-        body = [{"Text": text}]
-
-        resp = self._client.post(
-            url,
-            params=params,
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-            json=body,
+    def _translate_google_clients5(self, text: str) -> str:
+        resp = self._client.get(
+            "https://clients5.google.com/translate_a/t",
+            params={
+                "client": "dict-chrome-ex",
+                "sl": "en",
+                "tl": "zh-CN",
+                "q": text,
+            },
         )
-        if resp.status_code == 401:
-            token = self._get_edge_token(force_refresh=True)
-            resp = self._client.post(
-                url,
-                params=params,
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                json=body,
-            )
         resp.raise_for_status()
         data = resp.json()
-        return str(data[0]["translations"][0]["text"]).strip()
+        if isinstance(data, list) and data:
+            first = data[0]
+            if isinstance(first, str):
+                return first.strip()
+            if isinstance(first, list) and first and isinstance(first[0], str):
+                return first[0].strip()
+        if isinstance(data, dict) and "sentences" in data:
+            return "".join(str(s.get("trans", "")) for s in data["sentences"]).strip()
+        return ""
 
-    def _translate_google(self, text: str) -> str:
+    def _translate_google_gtx(self, text: str) -> str:
         resp = self._client.get(
             "https://translate.googleapis.com/translate_a/single",
             params={
@@ -162,12 +140,11 @@ class FreeWebTranslator:
             return cached
 
         providers = (
-            ("Edge", self._translate_edge),
-            ("Google", self._translate_google),
+            ("GoogleClients5", self._translate_google_clients5),
+            ("GoogleGtx", self._translate_google_gtx),
             ("MyMemory", self._translate_mymemory),
         )
 
-        # Try active (non-cooled-down) providers first; if all are cooling down, still try all
         active = [(n, fn) for n, fn in providers if not self._is_in_cooldown(n)]
         ordered = active if active else list(providers)
 
@@ -179,12 +156,11 @@ class FreeWebTranslator:
                     return translated
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code if exc.response is not None else 0
-                if status in (403, 429, 503):
-                    self._mark_cooldown(name)
-                logger.warning("%s free translation HTTP %s; trying fallback.", name, status)
+                self._mark_cooldown(name)
+                logger.warning("%s free translation HTTP %s; cooling down and falling back.", name, status)
             except Exception as exc:
                 self._mark_cooldown(name, seconds=30.0)
-                logger.warning("%s free translation failed (%s); trying fallback.", name, exc)
+                logger.warning("%s free translation failed (%s); falling back.", name, exc)
 
         return ""
 
