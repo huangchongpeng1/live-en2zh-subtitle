@@ -10,6 +10,8 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+VALID_DISPLAY_MODES = ("bilingual", "en_only", "zh_only")
+
 LLM_PRESETS: dict[str, dict[str, str]] = {
     "gemini_flash": {
         "label": "Google Gemini 2.5 Flash（推荐：响应快，AI Studio 有免费额度）",
@@ -44,15 +46,16 @@ class AppConfig:
     llm_api_key: str = ""
     llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     llm_model: str = "gemini-2.5-flash"
-    bilingual: bool = True
-    zh_font_size: int = 24
-    en_font_size: int = 15
+    display_mode: str = "bilingual"  # "bilingual" | "en_only" | "zh_only"
+    zh_font_size: int = 22
+    en_font_size: int = 22
+    sync_font_size: bool = True
     opacity: float = 0.82
     window_x: Optional[int] = None
     window_y: Optional[int] = None
     window_width: int = 860
-    interim_interval_sec: float = 1.2
-    silence_duration_sec: float = 0.45
+    interim_interval_sec: float = 0.45
+    silence_duration_sec: float = 0.48
 
 
 def default_config_path() -> Path:
@@ -69,6 +72,13 @@ def load_config(path: Path) -> AppConfig:
     except Exception as exc:
         logger.warning("Failed to load config from %s (%s); using defaults.", path, exc)
         return AppConfig()
+
+    # Migrate legacy boolean `bilingual` field to `display_mode`
+    if "display_mode" not in raw and "bilingual" in raw:
+        raw["display_mode"] = "bilingual" if bool(raw["bilingual"]) else "zh_only"
+
+    if raw.get("display_mode") not in VALID_DISPLAY_MODES:
+        raw.pop("display_mode", None)
 
     valid_names = {f.name for f in fields(AppConfig)}
     filtered = {k: v for k, v in raw.items() if k in valid_names}

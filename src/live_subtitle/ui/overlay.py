@@ -1,4 +1,4 @@
-"""Frameless translucent always-on-top subtitle overlay with Win32 click-through lock."""
+"""Frameless translucent YouTube-style left-aligned subtitle overlay with word-by-word reveal."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import logging
 from typing import Optional
 
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QGraphicsDropShadowEffect,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from live_subtitle.config import AppConfig
+from live_subtitle.pipeline import SubtitleEvent
 
 logger = logging.getLogger(__name__)
 
@@ -33,17 +34,17 @@ SWP_FRAMECHANGED = 0x0020
 EDGE_MARGIN = 10
 
 
-def _make_shadow(blur: float = 10.0, offset_y: float = 1.5) -> QGraphicsDropShadowEffect:
+def _make_shadow(blur: float = 8.0, offset_y: float = 1.2) -> QGraphicsDropShadowEffect:
     effect = QGraphicsDropShadowEffect()
     effect.setBlurRadius(blur)
-    effect.setColor(QColor(0, 0, 0, 210))
+    effect.setColor(QColor(0, 0, 0, 220))
     effect.setOffset(0.0, offset_y)
     return effect
 
 
 class SubtitleOverlay(QWidget):
     toggle_running_requested = Signal()
-    toggle_bilingual_requested = Signal()
+    display_mode_changed = Signal(str)  # "bilingual" | "en_only" | "zh_only"
     toggle_lock_requested = Signal()
     open_settings_requested = Signal()
     quit_requested = Signal()
@@ -60,6 +61,18 @@ class SubtitleOverlay(QWidget):
         self._resize_start_x = 0
         self._resize_start_geo = None
 
+        # Word-by-word YouTube-style English reveal state
+        self._en_utterance_id: int = -1
+        self._prev_en_line: str = ""
+        self._en_displayed_words: list[str] = []
+        self._en_target_words: list[str] = []
+        self._zh_utterance_id: int = -1
+        self._zh_text: str = ""
+
+        self._word_timer = QTimer(self)
+        self._word_timer.setInterval(45)
+        self._word_timer.timeout.connect(self._tick_word_reveal)
+
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -67,14 +80,13 @@ class SubtitleOverlay(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(460)
         self.setMaximumWidth(1600)
 
         self._build_ui()
         self.apply_config(config)
         self._restore_position(config)
 
-        # Auto-hide status hint after short feedback
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._restore_status_text)
@@ -82,15 +94,15 @@ class SubtitleOverlay(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 10, 18, 14)
+        root.setContentsMargins(18, 8, 18, 12)
         root.setSpacing(6)
 
-        # Top hover control bar
+        # Fixed-height top hover toolbar (never resizes window on hover/leave)
         self._toolbar = QWidget(self)
-        self._toolbar.setObjectName("toolbar")
+        self._toolbar.setFixedHeight(26)
         bar_layout = QHBoxLayout(self._toolbar)
-        bar_layout.setContentsMargins(0, 0, 0, 2)
-        bar_layout.setSpacing(6)
+        bar_layout.setContentsMargins(0, 0, 0, 0)
+        bar_layout.setSpacing(5)
 
         self._status_label = QLabel("● 初始化中...", self._toolbar)
         self._status_label.setStyleSheet(
@@ -99,10 +111,10 @@ class SubtitleOverlay(QWidget):
         bar_layout.addWidget(self._status_label)
         bar_layout.addStretch(1)
 
-        btn_style = (
+        self._btn_style_normal = (
             "QPushButton {"
             "  background-color: rgba(30, 41, 59, 200);"
-            "  color: #E2E8F0;"
+            "  color: #CBD5E1;"
             "  border: 1px solid rgba(148, 163, 184, 70);"
             "  border-radius: 5px;"
             "  padding: 2px 8px;"
@@ -115,25 +127,41 @@ class SubtitleOverlay(QWidget):
             "  color: #FFFFFF;"
             "}"
         )
+        self._btn_style_active = (
+            "QPushButton {"
+            "  background-color: rgba(2, 132, 199, 225);"
+            "  color: #FFFFFF;"
+            "  border: 1px solid #38BDF8;"
+            "  border-radius: 5px;"
+            "  padding: 2px 8px;"
+            "  font-size: 11px;"
+            "  font-weight: bold;"
+            "  font-family: 'Microsoft YaHei UI';"
+            "}"
+        )
+
+        # 3-mode buttons: 双语 / 英语 / 中文
+        self._mode_buttons: dict[str, QPushButton] = {}
+        for mode_key, label in (("bilingual", "双语"), ("en_only", "英语"), ("zh_only", "中文")):
+            btn = QPushButton(label, self._toolbar)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _checked=False, m=mode_key: self.display_mode_changed.emit(m))
+            self._mode_buttons[mode_key] = btn
+            bar_layout.addWidget(btn)
 
         self._btn_run = QPushButton("暂停", self._toolbar)
-        self._btn_run.setStyleSheet(btn_style)
+        self._btn_run.setStyleSheet(self._btn_style_normal)
         self._btn_run.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_run.clicked.connect(self.toggle_running_requested.emit)
 
-        self._btn_bilingual = QPushButton("双语", self._toolbar)
-        self._btn_bilingual.setStyleSheet(btn_style)
-        self._btn_bilingual.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_bilingual.clicked.connect(self.toggle_bilingual_requested.emit)
-
         self._btn_lock = QPushButton("锁定穿透", self._toolbar)
         self._btn_lock.setToolTip("锁定后鼠标点击穿透到下方视频，按 Ctrl+Shift+L 或右键托盘解锁")
-        self._btn_lock.setStyleSheet(btn_style)
+        self._btn_lock.setStyleSheet(self._btn_style_normal)
         self._btn_lock.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_lock.clicked.connect(self.toggle_lock_requested.emit)
 
         self._btn_settings = QPushButton("设置", self._toolbar)
-        self._btn_settings.setStyleSheet(btn_style)
+        self._btn_settings.setStyleSheet(self._btn_style_normal)
         self._btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_settings.clicked.connect(self.open_settings_requested.emit)
 
@@ -141,56 +169,113 @@ class SubtitleOverlay(QWidget):
         self._btn_close.setToolTip("退出软件")
         self._btn_close.setFixedWidth(24)
         self._btn_close.setStyleSheet(
-            btn_style
+            self._btn_style_normal
             + "QPushButton:hover { background-color: rgba(239, 68, 68, 180); border-color: #EF4444; }"
         )
         self._btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_close.clicked.connect(self.quit_requested.emit)
 
-        for b in (
-            self._btn_run,
-            self._btn_bilingual,
-            self._btn_lock,
-            self._btn_settings,
-            self._btn_close,
-        ):
+        for b in (self._btn_run, self._btn_lock, self._btn_settings, self._btn_close):
             bar_layout.addWidget(b)
 
         root.addWidget(self._toolbar)
 
-        # English source line
+        # Previous English line (shown in en_only mode for 2-line YouTube rolling look)
+        self._prev_en_label = QLabel("", self)
+        self._prev_en_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._prev_en_label.setWordWrap(True)
+        self._prev_en_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._prev_en_label.setGraphicsEffect(_make_shadow(blur=6.0, offset_y=1.0))
+        root.addWidget(self._prev_en_label)
+
+        # Current English line (left-aligned, word-by-word pop-in)
         self._en_label = QLabel("", self)
-        self._en_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._en_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._en_label.setWordWrap(True)
         self._en_label.setTextFormat(Qt.TextFormat.PlainText)
-        self._en_label.setGraphicsEffect(_make_shadow(blur=8.0, offset_y=1.0))
+        self._en_label.setGraphicsEffect(_make_shadow(blur=8.0, offset_y=1.2))
         root.addWidget(self._en_label)
 
-        # Chinese translated line
-        self._zh_label = QLabel("播放英文视频即可自动出中文字幕（悬停可拖动或设置）", self)
-        self._zh_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Chinese line (left-aligned, same size as English by default, calm update)
+        self._zh_label = QLabel("播放英文视频即可实时出字幕（悬停可切换 双语/英语/中文 或拖动）", self)
+        self._zh_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._zh_label.setWordWrap(True)
         self._zh_label.setTextFormat(Qt.TextFormat.PlainText)
-        self._zh_label.setGraphicsEffect(_make_shadow(blur=12.0, offset_y=1.5))
+        self._zh_label.setGraphicsEffect(_make_shadow(blur=10.0, offset_y=1.2))
         root.addWidget(self._zh_label)
 
-        self._toolbar.setVisible(True)
+        self._set_toolbar_controls_visible(True)
+
+    def _set_toolbar_controls_visible(self, visible: bool) -> None:
+        self._status_label.setVisible(visible)
+        for btn in self._mode_buttons.values():
+            btn.setVisible(visible)
+        for btn in (self._btn_run, self._btn_lock, self._btn_settings, self._btn_close):
+            btn.setVisible(visible)
+
+    def _apply_fixed_height(self) -> None:
+        """Compute a rock-solid height from font metrics so the overlay never jumps up and down."""
+        en_fm = QFontMetrics(self._en_label.font())
+        zh_fm = QFontMetrics(self._zh_label.font())
+        en_line_h = en_fm.lineSpacing()
+        zh_line_h = zh_fm.lineSpacing()
+
+        mode = self._config.display_mode
+        if mode == "bilingual":
+            self._prev_en_label.setVisible(False)
+            self._en_label.setVisible(True)
+            self._zh_label.setVisible(True)
+            en_box_h = int(en_line_h * 2.15)
+            zh_box_h = int(zh_line_h * 2.15)
+            self._en_label.setFixedHeight(en_box_h)
+            self._zh_label.setFixedHeight(zh_box_h)
+            total_h = 26 + 20 + 12 + en_box_h + zh_box_h
+        elif mode == "en_only":
+            self._prev_en_label.setVisible(True)
+            self._en_label.setVisible(True)
+            self._zh_label.setVisible(False)
+            prev_h = int(en_line_h * 1.25)
+            curr_h = int(en_line_h * 2.15)
+            self._prev_en_label.setFixedHeight(prev_h)
+            self._en_label.setFixedHeight(curr_h)
+            total_h = 26 + 20 + 12 + prev_h + curr_h
+        else:  # zh_only
+            self._prev_en_label.setVisible(False)
+            self._en_label.setVisible(False)
+            self._zh_label.setVisible(True)
+            zh_box_h = int(zh_line_h * 2.25)
+            self._zh_label.setFixedHeight(zh_box_h)
+            total_h = 26 + 20 + 8 + zh_box_h
+
+        if self.height() != total_h:
+            bottom = self.y() + self.height() if self.isVisible() else None
+            self.setFixedHeight(total_h)
+            if bottom is not None:
+                self.move(self.x(), max(0, bottom - total_h))
 
     def apply_config(self, config: AppConfig) -> None:
         self._config = config
         self.resize(config.window_width, self.height())
 
-        en_font = QFont("Segoe UI", config.en_font_size)
+        en_font = QFont("Segoe UI", config.en_font_size, QFont.Weight.DemiBold)
+        self._prev_en_label.setFont(en_font)
+        self._prev_en_label.setStyleSheet("color: #CBD5E1;")
         self._en_label.setFont(en_font)
-        self._en_label.setStyleSheet("color: #CBD5E1;")
-        self._en_label.setVisible(config.bilingual and bool(self._en_label.text()))
+        self._en_label.setStyleSheet("color: #F8FAFC;")
 
         zh_font = QFont("Microsoft YaHei UI", config.zh_font_size, QFont.Weight.DemiBold)
         self._zh_label.setFont(zh_font)
         self._zh_label.setStyleSheet("color: #FFFFFF;")
 
-        self._btn_bilingual.setText("双语" if config.bilingual else "仅中文")
-        self._adjust_height()
+        for mode_key, btn in self._mode_buttons.items():
+            btn.setStyleSheet(
+                self._btn_style_active if mode_key == config.display_mode else self._btn_style_normal
+            )
+
+        if config.display_mode == "en_only" and not self._en_label.text():
+            self._en_label.setText("Play an English video to see live subtitles...")
+
+        self._apply_fixed_height()
         self.update()
 
     def _restore_position(self, config: AppConfig) -> None:
@@ -198,40 +283,91 @@ class SubtitleOverlay(QWidget):
         if screen is not None:
             geo = screen.availableGeometry()
             default_x = geo.x() + (geo.width() - config.window_width) // 2
-            default_y = geo.y() + geo.height() - 165
+            default_y = geo.y() + geo.height() - self.height() - 48
         else:
-            default_x, default_y = 240, 760
+            default_x, default_y = 240, 740
 
         x = config.window_x if config.window_x is not None else default_x
         y = config.window_y if config.window_y is not None else default_y
         self.move(x, y)
-        self.resize(config.window_width, max(96, self.sizeHint().height()))
+        self.resize(config.window_width, self.height())
 
-    def _adjust_height(self) -> None:
-        self.layout().activate()
-        hint_h = self.sizeHint().height()
-        target_h = max(88, min(320, hint_h))
-        if abs(self.height() - target_h) > 4:
-            # Keep bottom anchor steady so subtitle grows upward instead of falling off-screen
-            bottom = self.y() + self.height()
-            new_y = max(0, bottom - target_h)
-            self.setGeometry(self.x(), new_y, self.width(), target_h)
+    def handle_subtitle_event(self, event: SubtitleEvent) -> None:
+        """Apply a streaming ASR or translated Chinese event without flicker."""
+        if event.stage == "asr":
+            self._update_english_stream(event.utterance_id, event.english, is_final=event.is_final)
+            return
+
+        # stage == "translated": calmly update Chinese line without disturbing live English
+        if event.utterance_id < self._zh_utterance_id:
+            return
+        self._zh_utterance_id = event.utterance_id
+        if event.chinese:
+            self._zh_text = event.chinese
+            self._zh_label.setText(self._zh_text)
+        elif not self._zh_text and event.english:
+            self._zh_label.setText(event.english)
+
+    def _update_english_stream(self, utterance_id: int, text: str, *, is_final: bool) -> None:
+        words = text.strip().split()
+        if not words:
+            return
+
+        if utterance_id != self._en_utterance_id:
+            # Move completed previous English sentence up to the rolling top line (used in en_only mode)
+            if self._en_target_words:
+                self._prev_en_line = " ".join(self._en_target_words)
+                self._prev_en_label.setText(self._prev_en_line)
+            self._en_utterance_id = utterance_id
+            self._en_displayed_words = []
+            self._en_target_words = list(words)
+            # Show the first 1-2 words immediately, then smoothly pop remaining words
+            self._tick_word_reveal()
+            if len(self._en_displayed_words) < len(self._en_target_words):
+                self._word_timer.start()
+            return
+
+        # Same utterance: monotonically extend target words (never delete displayed prefix)
+        if len(words) > len(self._en_target_words):
+            self._en_target_words = list(words)
+            if not self._word_timer.isActive():
+                self._word_timer.start()
+        elif is_final and words:
+            # Final pass may polish punctuation on the last word
+            self._en_target_words = list(words)
+            if len(self._en_displayed_words) >= len(self._en_target_words):
+                self._en_displayed_words = list(self._en_target_words)
+                self._render_english_text()
+            elif not self._word_timer.isActive():
+                self._word_timer.start()
+
+    def _tick_word_reveal(self) -> None:
+        remaining = len(self._en_target_words) - len(self._en_displayed_words)
+        if remaining <= 0:
+            self._word_timer.stop()
+            return
+
+        # Pop 1 word per tick normally (YouTube style); speed up gently if backlog > 5 words
+        step = 1 if remaining <= 5 else 2
+        next_len = min(len(self._en_target_words), len(self._en_displayed_words) + step)
+        self._en_displayed_words = list(self._en_target_words[:next_len])
+        self._render_english_text()
+
+        if len(self._en_displayed_words) >= len(self._en_target_words):
+            self._word_timer.stop()
+
+    def _render_english_text(self) -> None:
+        self._en_label.setText(" ".join(self._en_displayed_words))
 
     def set_subtitle(self, english: str, chinese: str, *, is_final: bool) -> None:
-        self._en_label.setText(english)
-        self._en_label.setVisible(self._config.bilingual and bool(english))
-
-        display_zh = chinese if chinese else english
-        self._zh_label.setText(display_zh)
-
-        if is_final:
-            self._en_label.setStyleSheet("color: #CBD5E1;")
-            self._zh_label.setStyleSheet("color: #FFFFFF;")
-        else:
-            self._en_label.setStyleSheet("color: #94A3B8; font-style: italic;")
-            self._zh_label.setStyleSheet("color: #E2E8F0;")
-
-        self._adjust_height()
+        """Convenience helper for smoke tests and direct display."""
+        if english:
+            self._en_target_words = english.split()
+            self._en_displayed_words = list(self._en_target_words)
+            self._en_label.setText(english)
+        if chinese:
+            self._zh_text = chinese
+            self._zh_label.setText(chinese)
 
     def set_status(self, text: str) -> None:
         self._persistent_status = text
@@ -251,7 +387,7 @@ class SubtitleOverlay(QWidget):
 
     def set_click_through(self, locked: bool) -> None:
         self._locked = locked
-        self._toolbar.setVisible(not locked and self._hovered)
+        self._set_toolbar_controls_visible(not locked and self._hovered)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, locked)
 
         try:
@@ -275,7 +411,6 @@ class SubtitleOverlay(QWidget):
         except Exception as exc:
             logger.warning("Win32 click-through toggle failed: %s", exc)
 
-        self._adjust_height()
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -283,29 +418,27 @@ class SubtitleOverlay(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         alpha = int(max(0.15, min(0.98, self._config.opacity)) * 255)
-        bg = QColor(15, 23, 42, alpha)
+        bg = QColor(12, 16, 24, alpha)
         path = QPainterPath()
-        path.addRoundedRect(1, 1, self.width() - 2, self.height() - 2, 14, 14)
+        path.addRoundedRect(1, 1, self.width() - 2, self.height() - 2, 12, 12)
         painter.fillPath(path, bg)
 
         if not self._locked:
-            border_alpha = 110 if self._hovered else 45
+            border_alpha = 110 if self._hovered else 35
             painter.setPen(QPen(QColor(148, 163, 184, border_alpha), 1.0))
             painter.drawPath(path)
 
     def enterEvent(self, event) -> None:
         self._hovered = True
         if not self._locked:
-            self._toolbar.setVisible(True)
-            self._adjust_height()
+            self._set_toolbar_controls_visible(True)
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._hovered = False
         if not self._locked:
-            self._toolbar.setVisible(False)
-            self._adjust_height()
+            self._set_toolbar_controls_visible(False)
         self.unsetCursor()
         self.update()
         super().leaveEvent(event)
@@ -343,7 +476,6 @@ class SubtitleOverlay(QWidget):
                 new_w = max(self.minimumWidth(), min(self.maximumWidth(), geo.width() - dx))
                 new_x = geo.x() + (geo.width() - new_w)
                 self.setGeometry(new_x, geo.y(), new_w, geo.height())
-            self._adjust_height()
             event.accept()
             return
 

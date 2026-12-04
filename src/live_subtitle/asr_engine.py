@@ -1,4 +1,4 @@
-"""Local Faster-Whisper ASR engine with CUDA DLL registration and hallucination filtering."""
+"""Local Faster-Whisper ASR engine with CUDA DLL registration, auto-gain, and hallucination filtering."""
 
 from __future__ import annotations
 
@@ -33,6 +33,17 @@ def register_cuda_dlls() -> None:
                     os.add_dll_directory(bin_str)
                 except OSError:
                     pass
+
+
+def normalize_speech_gain(audio: np.ndarray, target_peak: float = 0.85, max_gain: float = 12.0) -> np.ndarray:
+    """Boost quiet Windows loopback audio to Whisper's sweet spot without clipping or amplifying dead silence."""
+    if len(audio) == 0:
+        return audio
+    peak = float(np.max(np.abs(audio)))
+    if peak < 0.004 or peak >= 0.75:
+        return audio
+    gain = min(max_gain, target_peak / peak)
+    return np.clip(audio * gain, -1.0, 1.0).astype(np.float32, copy=False)
 
 
 @dataclass
@@ -93,12 +104,10 @@ class HallucinationFilter:
         if not cleaned:
             return ""
 
-        # Strip pure bracketed tags like [Music], (applause)
         stripped_tags = re.sub(r"[\[\(][^\]\)]*[\]\)]", "", cleaned).strip()
         if not stripped_tags:
             return ""
 
-        # Drop punctuation-only strings
         alnum = re.sub(r"[^a-zA-Z0-9\s]", " ", stripped_tags).lower()
         norm = re.sub(r"\s+", " ", alnum).strip()
         if not norm:
@@ -112,10 +121,8 @@ class HallucinationFilter:
             if sub in lower_raw:
                 return ""
 
-        # Detect runaway repetition loops ("the the the the the")
         words = norm.split()
         if len(words) >= 4:
-            # Consecutive identical word >= 4 times
             run = 1
             for i in range(1, len(words)):
                 if words[i] == words[i - 1]:
@@ -124,7 +131,6 @@ class HallucinationFilter:
                         return ""
                 else:
                     run = 1
-            # Single word dominates >= 70% of a >= 5-word segment
             if len(words) >= 5:
                 most_common_count = Counter(words).most_common(1)[0][1]
                 if most_common_count / len(words) >= 0.7:
@@ -172,7 +178,6 @@ class FasterWhisperEngine:
                 )
                 self.active_device = "cuda"
                 self.active_compute_type = "float16"
-                # Quick smoke warmup to catch missing cuDNN DLLs at load time
                 _segs, _ = self._model.transcribe(
                     np.zeros(16000, dtype=np.float32),
                     language="en",
@@ -209,13 +214,20 @@ class FasterWhisperEngine:
         assert self._model is not None
 
         t0 = time.perf_counter()
-        beam_size = 2 if is_final else 1
+        prepared = normalize_speech_gain(audio)
+        beam_size = 5 if is_final else 1
+        temperature = (0.0, 0.2, 0.4) if is_final else 0.0
+
         segments_iter, _info = self._model.transcribe(
-            audio,
+            prepared,
             language="en",
             beam_size=beam_size,
-            vad_filter=True,
+            best_of=beam_size,
+            temperature=temperature,
+            vad_filter=False,
             condition_on_previous_text=False,
+            no_speech_threshold=0.6,
+            compression_ratio_threshold=2.2,
             initial_prompt=context_prompt or None,
         )
         segments = list(segments_iter)

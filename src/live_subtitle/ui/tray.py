@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Callable
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 
@@ -38,7 +38,7 @@ class SubtitleTrayIcon(QSystemTrayIcon):
         on_toggle_visible: Callable[[], None],
         on_toggle_lock: Callable[[], None],
         on_toggle_running: Callable[[], None],
-        on_toggle_bilingual: Callable[[], None],
+        on_set_display_mode: Callable[[str], None],
         on_open_settings: Callable[[], None],
         on_quit: Callable[[], None],
         parent=None,
@@ -56,8 +56,19 @@ class SubtitleTrayIcon(QSystemTrayIcon):
         self._act_lock = QAction("锁定鼠标穿透 (Ctrl+Shift+L)", menu)
         self._act_lock.triggered.connect(on_toggle_lock)
 
-        self._act_bilingual = QAction("切换中英双语 / 仅中文", menu)
-        self._act_bilingual.triggered.connect(on_toggle_bilingual)
+        mode_group = QActionGroup(menu)
+        mode_group.setExclusive(True)
+        self._mode_actions: dict[str, QAction] = {}
+        for key, title in (
+            ("bilingual", "显示模式：双语"),
+            ("en_only", "显示模式：仅英语"),
+            ("zh_only", "显示模式：仅中文"),
+        ):
+            act = QAction(title, menu)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _checked=False, m=key: on_set_display_mode(m))
+            mode_group.addAction(act)
+            self._mode_actions[key] = act
 
         self._act_settings = QAction("设置...", menu)
         self._act_settings.triggered.connect(on_open_settings)
@@ -68,7 +79,9 @@ class SubtitleTrayIcon(QSystemTrayIcon):
         menu.addAction(self._act_visible)
         menu.addAction(self._act_running)
         menu.addAction(self._act_lock)
-        menu.addAction(self._act_bilingual)
+        menu.addSeparator()
+        for act in self._mode_actions.values():
+            menu.addAction(act)
         menu.addSeparator()
         menu.addAction(self._act_settings)
         menu.addSeparator()
@@ -82,9 +95,10 @@ class SubtitleTrayIcon(QSystemTrayIcon):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
             self._on_toggle_visible()
 
-    def update_state(self, *, running: bool, locked: bool, bilingual: bool) -> None:
+    def update_state(self, *, running: bool, locked: bool, display_mode: str) -> None:
         self._act_running.setText("暂停监听" if running else "开始监听")
         self._act_lock.setText(
             "解锁字幕窗口 (Ctrl+Shift+L)" if locked else "锁定鼠标穿透 (Ctrl+Shift+L)"
         )
-        self._act_bilingual.setText("切换为：仅中文" if bilingual else "切换为：中英双语")
+        for key, act in self._mode_actions.items():
+            act.setChecked(key == display_mode)

@@ -1,4 +1,6 @@
-"""Multi-threaded real-time subtitle pipeline: Audio -> VAD -> ASR -> Translation -> UI."""
+"""Multi-threaded real-time subtitle pipeline:
+Audio -> Silero VAD -> Faster-Whisper -> Monotonic Word Stabilizer (EN immediately) -> Calm Final Translation (ZH).
+"""
 
 from __future__ import annotations
 
@@ -13,6 +15,7 @@ from typing import Callable, Optional
 import numpy as np
 
 from live_subtitle.asr_engine import ASREngine, HallucinationFilter
+from live_subtitle.stabilizer import TextStabilizer
 from live_subtitle.translator import ContextPair, Translator
 from live_subtitle.vad_segmenter import SpeechSegment, VADSegmenter
 
@@ -26,6 +29,7 @@ class SubtitleEvent:
     chinese: str
     is_final: bool
     latency_ms: float
+    stage: str = "translated"  # "asr" (immediate streaming English) | "translated" (finalized Chinese)
 
 
 @dataclass
@@ -46,6 +50,7 @@ class SubtitlePipeline:
         on_subtitle: Callable[[SubtitleEvent], None],
         on_status: Optional[Callable[[str], None]] = None,
         hallucination_filter: Optional[HallucinationFilter] = None,
+        display_mode: str = "bilingual",
     ) -> None:
         self._asr = asr_engine
         self._translator = translator
@@ -53,11 +58,11 @@ class SubtitlePipeline:
         self._on_subtitle = on_subtitle
         self._on_status = on_status
         self._filter = hallucination_filter or HallucinationFilter()
+        self._stabilizer = TextStabilizer()
+        self._display_mode = display_mode
 
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=120)
         self._final_jobs: queue.Queue[_TranscriptJob] = queue.Queue(maxsize=32)
-        self._latest_interim_lock = threading.Lock()
-        self._latest_interim: Optional[_TranscriptJob] = None
         self._translate_wakeup = threading.Event()
 
         self._stop_event = threading.Event()
@@ -67,7 +72,10 @@ class SubtitlePipeline:
 
         self._context_history: deque[ContextPair] = deque(maxlen=2)
         self._last_asr_prompt = ""
-        self._last_interim_text = ""
+        self._last_emitted_en = ""
+
+    def set_display_mode(self, mode: str) -> None:
+        self._display_mode = mode
 
     def start_workers(self) -> None:
         self._stop_event.clear()
@@ -91,6 +99,8 @@ class SubtitlePipeline:
         if paused:
             self._paused.set()
             self._vad.reset()
+            self._stabilizer.reset()
+            self._last_emitted_en = ""
             while not self._audio_queue.empty():
                 try:
                     self._audio_queue.get_nowait()
@@ -105,7 +115,6 @@ class SubtitlePipeline:
         try:
             self._audio_queue.put_nowait(chunk)
         except queue.Full:
-            # Drop oldest frame to prevent unbounded latency buildup
             try:
                 self._audio_queue.get_nowait()
             except queue.Empty:
@@ -114,6 +123,12 @@ class SubtitlePipeline:
                 self._audio_queue.put_nowait(chunk)
             except queue.Full:
                 pass
+
+    def _emit_safe(self, event: SubtitleEvent) -> None:
+        try:
+            self._on_subtitle(event)
+        except Exception as exc:
+            logger.exception("Subtitle callback error: %s", exc)
 
     def _asr_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -146,69 +161,68 @@ class SubtitlePipeline:
         if not cleaned:
             return
 
-        if not seg.is_final:
-            if cleaned == self._last_interim_text:
-                return
-            self._last_interim_text = cleaned
-            with self._latest_interim_lock:
-                self._latest_interim = _TranscriptJob(
-                    utterance_id=seg.utterance_id,
-                    english=cleaned,
-                    is_final=False,
-                    asr_ms=res.latency_ms,
-                )
-            self._translate_wakeup.set()
-        else:
-            self._last_interim_text = ""
-            self._last_asr_prompt = cleaned[-120:]
-            with self._latest_interim_lock:
-                # Clear stale interim for this utterance once finalized
-                if (
-                    self._latest_interim is not None
-                    and self._latest_interim.utterance_id <= seg.utterance_id
-                ):
-                    self._latest_interim = None
-            try:
-                self._final_jobs.put_nowait(
-                    _TranscriptJob(
-                        utterance_id=seg.utterance_id,
-                        english=cleaned,
-                        is_final=True,
-                        asr_ms=res.latency_ms,
-                    )
-                )
-            except queue.Full:
-                try:
-                    self._final_jobs.get_nowait()
-                except queue.Empty:
-                    pass
-                self._final_jobs.put_nowait(
-                    _TranscriptJob(
-                        utterance_id=seg.utterance_id,
-                        english=cleaned,
-                        is_final=True,
-                        asr_ms=res.latency_ms,
-                    )
-                )
-            self._translate_wakeup.set()
+        stabilized = self._stabilizer.update(seg.utterance_id, cleaned, is_final=seg.is_final)
+        if not stabilized:
+            return
 
-    def _next_translation_job(self) -> Optional[_TranscriptJob]:
-        # Prioritize finalized sentences over interim drafts
+        if not seg.is_final:
+            if stabilized == self._last_emitted_en:
+                return
+            self._last_emitted_en = stabilized
+        else:
+            self._last_emitted_en = ""
+            if res.no_speech_prob < 0.35:
+                self._last_asr_prompt = stabilized[-120:]
+
+        mode = self._display_mode
+
+        # Step 1: Immediately emit monotonic stabilized English (word-by-word streaming)
+        if mode in ("bilingual", "en_only"):
+            self._emit_safe(
+                SubtitleEvent(
+                    utterance_id=seg.utterance_id,
+                    english=stabilized,
+                    chinese="",
+                    is_final=seg.is_final,
+                    latency_ms=res.latency_ms,
+                    stage="asr",
+                )
+            )
+
+        # In English-only mode, skip translation completely
+        if mode == "en_only":
+            return
+
+        # Step 2: Translate finalized sentences calmly (eliminates mid-sentence Chinese scrambling/flicker)
+        if not seg.is_final:
+            return
+
+        job = _TranscriptJob(
+            utterance_id=seg.utterance_id,
+            english=stabilized,
+            is_final=True,
+            asr_ms=res.latency_ms,
+        )
         try:
-            return self._final_jobs.get_nowait()
-        except queue.Empty:
-            pass
-        with self._latest_interim_lock:
-            job = self._latest_interim
-            self._latest_interim = None
-            return job
+            self._final_jobs.put_nowait(job)
+        except queue.Full:
+            try:
+                self._final_jobs.get_nowait()
+            except queue.Empty:
+                pass
+            self._final_jobs.put_nowait(job)
+        self._translate_wakeup.set()
 
     def _translate_loop(self) -> None:
         while not self._stop_event.is_set():
-            job = self._next_translation_job()
-            if job is None:
+            try:
+                job = self._final_jobs.get_nowait()
+            except queue.Empty:
                 self._translate_wakeup.wait(timeout=0.1)
                 self._translate_wakeup.clear()
+                continue
+
+            if self._display_mode == "en_only":
                 continue
 
             t0 = time.perf_counter()
@@ -217,24 +231,22 @@ class SubtitlePipeline:
                 zh = self._translator.translate(
                     job.english,
                     context=context,
-                    is_final=job.is_final,
+                    is_final=True,
                 )
             except Exception as exc:
                 logger.warning("Translation failed (%s); emitting English only.", exc)
                 zh = ""
 
             tr_ms = (time.perf_counter() - t0) * 1000.0
-            if job.is_final:
-                self._context_history.append((job.english, zh))
+            self._context_history.append((job.english, zh))
 
-            event = SubtitleEvent(
-                utterance_id=job.utterance_id,
-                english=job.english,
-                chinese=zh,
-                is_final=job.is_final,
-                latency_ms=job.asr_ms + tr_ms,
+            self._emit_safe(
+                SubtitleEvent(
+                    utterance_id=job.utterance_id,
+                    english=job.english,
+                    chinese=zh,
+                    is_final=True,
+                    latency_ms=job.asr_ms + tr_ms,
+                    stage="translated",
+                )
             )
-            try:
-                self._on_subtitle(event)
-            except Exception as exc:
-                logger.exception("Subtitle callback error: %s", exc)

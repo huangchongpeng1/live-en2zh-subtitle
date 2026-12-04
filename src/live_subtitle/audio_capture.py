@@ -1,14 +1,14 @@
-"""Windows WASAPI Loopback system audio capture with 16kHz mono resampling."""
+"""Windows WASAPI Loopback system audio capture with anti-aliased 16kHz mono resampling."""
 
 from __future__ import annotations
 
 import logging
-import queue
 import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+import av
 import numpy as np
 
 logger = logging.getLogger(__name__)
@@ -27,28 +27,77 @@ class AudioDeviceInfo:
     is_default: bool = False
 
 
+class StreamResampler:
+    """Stateful studio-grade anti-aliased resampler (FFmpeg libswresample) to 16kHz mono float32."""
+
+    def __init__(
+        self,
+        channels: int,
+        src_rate: int,
+        dst_rate: int = TARGET_SAMPLE_RATE,
+    ) -> None:
+        self.channels = max(1, channels)
+        self.src_rate = src_rate
+        self.dst_rate = dst_rate
+        self._resampler: Optional[av.AudioResampler] = (
+            av.AudioResampler(format="flt", layout="mono", rate=dst_rate)
+            if src_rate != dst_rate
+            else None
+        )
+
+    def _bytes_to_mono_float32(self, pcm_bytes: bytes) -> np.ndarray:
+        if not pcm_bytes:
+            return np.zeros(0, dtype=np.float32)
+        samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        if self.channels > 1:
+            usable = (len(samples) // self.channels) * self.channels
+            if usable == 0:
+                return np.zeros(0, dtype=np.float32)
+            samples = samples[:usable].reshape(-1, self.channels).mean(axis=1)
+        return np.ascontiguousarray(samples, dtype=np.float32)
+
+    def process(self, pcm_bytes: bytes) -> np.ndarray:
+        mono = self._bytes_to_mono_float32(pcm_bytes)
+        if len(mono) == 0:
+            return mono
+        if self._resampler is None:
+            return mono
+
+        frame = av.AudioFrame.from_ndarray(mono.reshape(1, -1), format="flt", layout="mono")
+        frame.sample_rate = self.src_rate
+        out_frames = self._resampler.resample(frame)
+        if not out_frames:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate([f.to_ndarray().reshape(-1) for f in out_frames]).astype(
+            np.float32, copy=False
+        )
+
+    def flush(self) -> np.ndarray:
+        if self._resampler is None:
+            return np.zeros(0, dtype=np.float32)
+        out_frames = self._resampler.resample(None)
+        if not out_frames:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate([f.to_ndarray().reshape(-1) for f in out_frames]).astype(
+            np.float32, copy=False
+        )
+
+
 def resample_to_16k_mono(
     pcm_bytes: bytes,
     channels: int,
     src_rate: int,
     dst_rate: int = TARGET_SAMPLE_RATE,
 ) -> np.ndarray:
-    """Convert interleaved int16 PCM bytes into 16kHz mono float32 in [-1.0, 1.0]."""
+    """One-shot anti-aliased conversion from interleaved int16 PCM bytes to 16kHz mono float32."""
     if not pcm_bytes:
         return np.zeros(0, dtype=np.float32)
-
-    samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-    if channels > 1:
-        usable = (len(samples) // channels) * channels
-        samples = samples[:usable].reshape(-1, channels).mean(axis=1)
-
-    if src_rate == dst_rate or len(samples) == 0:
-        return samples.astype(np.float32, copy=False)
-
-    dst_len = max(1, int(round(len(samples) * dst_rate / src_rate)))
-    x_old = np.linspace(0.0, 1.0, num=len(samples), endpoint=False)
-    x_new = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)
-    return np.interp(x_new, x_old, samples).astype(np.float32)
+    resampler = StreamResampler(channels=channels, src_rate=src_rate, dst_rate=dst_rate)
+    body = resampler.process(pcm_bytes)
+    tail = resampler.flush()
+    if len(tail) > 0:
+        return np.concatenate([body, tail]).astype(np.float32, copy=False)
+    return body
 
 
 def list_loopback_devices() -> list[AudioDeviceInfo]:
@@ -77,18 +126,12 @@ def list_loopback_devices() -> list[AudioDeviceInfo]:
     finally:
         pa.terminate()
 
-    # Put default device first for convenience
     devices.sort(key=lambda d: (not d.is_default, d.name.lower()))
     return devices
 
 
 class WasapiLoopbackCapture:
-    """Non-blocking WASAPI Loopback audio capture with silence heartbeat.
-
-    Windows WASAPI loopback stops delivering audio callbacks when playback pauses.
-    A lightweight watchdog thread injects 100ms silence frames whenever loopback goes
-    quiet so downstream VAD immediately detects pauses and finalizes the last sentence.
-    """
+    """Non-blocking WASAPI Loopback audio capture with anti-aliased resampling & silence heartbeat."""
 
     def __init__(
         self,
@@ -102,6 +145,7 @@ class WasapiLoopbackCapture:
 
         self._pa = None
         self._stream = None
+        self._resampler: Optional[StreamResampler] = None
         self._running = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
         self._last_audio_time = 0.0
@@ -137,14 +181,21 @@ class WasapiLoopbackCapture:
         channels = target.channels
         src_rate = target.sample_rate
         frames_per_buffer = max(256, int(src_rate * CHUNK_DURATION_SEC))
+        self._resampler = StreamResampler(
+            channels=channels,
+            src_rate=src_rate,
+            dst_rate=TARGET_SAMPLE_RATE,
+        )
 
         def _callback(in_data, frame_count, time_info, status):
             if not self._running.is_set():
                 return (None, pyaudio.paComplete)
             try:
-                mono_16k = resample_to_16k_mono(in_data, channels, src_rate, TARGET_SAMPLE_RATE)
+                assert self._resampler is not None
+                mono_16k = self._resampler.process(in_data)
                 self._last_audio_time = time.monotonic()
-                self._emit_resampled(mono_16k)
+                if len(mono_16k) > 0:
+                    self._emit_resampled(mono_16k)
             except Exception as exc:
                 logger.exception("Audio callback error: %s", exc)
             return (None, pyaudio.paContinue)
@@ -212,6 +263,7 @@ class WasapiLoopbackCapture:
             self._watchdog_thread.join(timeout=0.5)
         self._watchdog_thread = None
         self._cleanup_pa()
+        self._resampler = None
         with self._buf_lock:
             self._buf = np.zeros(0, dtype=np.float32)
 

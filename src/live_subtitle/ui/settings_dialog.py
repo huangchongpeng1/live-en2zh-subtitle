@@ -29,7 +29,7 @@ class SettingsDialog(QDialog):
     def __init__(self, config: AppConfig, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("实时字幕设置")
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(520)
         self._config = config
         self._devices: list[AudioDeviceInfo] = []
 
@@ -41,7 +41,7 @@ class SettingsDialog(QDialog):
         root.setSpacing(12)
 
         # 1. Audio & Speech Recognition
-        asr_group = QGroupBox("音频与本地语音识别 (Faster-Whisper)")
+        asr_group = QGroupBox("音频与本地语音识别 (Faster-Whisper + Silero VAD)")
         asr_form = QFormLayout(asr_group)
 
         self._device_combo = QComboBox()
@@ -50,8 +50,8 @@ class SettingsDialog(QDialog):
 
         self._model_combo = QComboBox()
         self._model_combo.addItem("distil-large-v3（推荐：英语专精高精度，RTX GPU 极快）", "distil-large-v3")
-        self._model_combo.addItem("large-v3-turbo（多口音/背景音乐最强，约 1.6GB）", "large-v3-turbo")
-        self._model_combo.addItem("small.en（轻量快速，约 480MB，低显存/CPU 友好）", "small.en")
+        self._model_combo.addItem("large-v3-turbo（复杂口音/背景音乐最强，约 1.6GB）", "large-v3-turbo")
+        self._model_combo.addItem("small.en（轻量快速，约 480MB）", "small.en")
         asr_form.addRow("本地识别模型:", self._model_combo)
 
         self._compute_combo = QComboBox()
@@ -68,7 +68,7 @@ class SettingsDialog(QDialog):
 
         self._tr_mode_combo = QComboBox()
         self._tr_mode_combo.addItem("免配置免费翻译（开箱即用，无需 API Key）", "free")
-        self._tr_mode_combo.addItem("大模型意译（半句免费草稿 + 整句 LLM 上下文精译）", "openai_compatible")
+        self._tr_mode_combo.addItem("大模型意译（整句 LLM 结合上下文精译，限流自动回退）", "openai_compatible")
         self._tr_mode_combo.currentIndexChanged.connect(self._update_llm_visibility)
         tr_form.addRow("翻译模式:", self._tr_mode_combo)
 
@@ -93,7 +93,7 @@ class SettingsDialog(QDialog):
 
         self._llm_hint = QLabel(
             "提示：推荐 Gemini 2.5 Flash（Google AI Studio 有免费额度且响应快）或 DeepSeek；"
-            "遇到限流会自动回退免费翻译，不会断字幕。"
+            "仅在整句定稿时调用以节省额度，遇到限流自动回退免费翻译。"
         )
         self._llm_hint.setWordWrap(True)
         self._llm_hint.setStyleSheet("color: #64748B; font-size: 11px;")
@@ -105,16 +105,24 @@ class SettingsDialog(QDialog):
         ui_group = QGroupBox("悬浮窗外观")
         ui_form = QFormLayout(ui_group)
 
-        self._bilingual_check = QCheckBox("同时显示英文原文与中文译文（取消勾选则仅显示中文）")
-        ui_form.addRow("字幕模式:", self._bilingual_check)
+        self._display_mode_combo = QComboBox()
+        self._display_mode_combo.addItem("双语（先逐词出英文，句末补中文）", "bilingual")
+        self._display_mode_combo.addItem("仅英语（YouTube 风格逐词弹出，不请求翻译）", "en_only")
+        self._display_mode_combo.addItem("仅中文（安静显示中文译文）", "zh_only")
+        ui_form.addRow("显示模式:", self._display_mode_combo)
+
+        self._sync_font_check = QCheckBox("英文与中文保持相同字号")
+        self._sync_font_check.toggled.connect(self._on_sync_toggled)
+        ui_form.addRow("字号同步:", self._sync_font_check)
 
         self._zh_size_spin = QSpinBox()
         self._zh_size_spin.setRange(14, 48)
         self._zh_size_spin.setSuffix(" pt")
+        self._zh_size_spin.valueChanged.connect(self._on_zh_size_changed)
         ui_form.addRow("中文字号:", self._zh_size_spin)
 
         self._en_size_spin = QSpinBox()
-        self._en_size_spin.setRange(10, 36)
+        self._en_size_spin.setRange(14, 48)
         self._en_size_spin.setSuffix(" pt")
         ui_form.addRow("英文字号:", self._en_size_spin)
 
@@ -152,31 +160,35 @@ class SettingsDialog(QDialog):
             self._device_combo.addItem(f"{dev.name}{tag}", dev.index)
 
     def _load_values(self, cfg: AppConfig) -> None:
-        idx = self._device_combo.findData(cfg.audio_device_index)
-        self._device_combo.setCurrentIndex(max(0, idx))
-
-        idx = self._model_combo.findData(cfg.asr_model)
-        self._model_combo.setCurrentIndex(max(0, idx))
-
-        idx = self._compute_combo.findData(cfg.asr_device)
-        self._compute_combo.setCurrentIndex(max(0, idx))
-
-        idx = self._tr_mode_combo.findData(cfg.translator_mode)
-        self._tr_mode_combo.setCurrentIndex(max(0, idx))
-
-        idx = self._preset_combo.findData(cfg.llm_preset)
-        self._preset_combo.setCurrentIndex(max(0, idx))
+        self._device_combo.setCurrentIndex(max(0, self._device_combo.findData(cfg.audio_device_index)))
+        self._model_combo.setCurrentIndex(max(0, self._model_combo.findData(cfg.asr_model)))
+        self._compute_combo.setCurrentIndex(max(0, self._compute_combo.findData(cfg.asr_device)))
+        self._tr_mode_combo.setCurrentIndex(max(0, self._tr_mode_combo.findData(cfg.translator_mode)))
+        self._preset_combo.setCurrentIndex(max(0, self._preset_combo.findData(cfg.llm_preset)))
+        self._display_mode_combo.setCurrentIndex(
+            max(0, self._display_mode_combo.findData(cfg.display_mode))
+        )
 
         self._base_url_edit.setText(cfg.llm_base_url)
         self._model_name_edit.setText(cfg.llm_model)
         self._api_key_edit.setText(cfg.llm_api_key)
 
-        self._bilingual_check.setChecked(cfg.bilingual)
+        self._sync_font_check.setChecked(cfg.sync_font_size)
         self._zh_size_spin.setValue(cfg.zh_font_size)
-        self._en_size_spin.setValue(cfg.en_font_size)
+        self._en_size_spin.setValue(cfg.zh_font_size if cfg.sync_font_size else cfg.en_font_size)
+        self._en_size_spin.setEnabled(not cfg.sync_font_size)
         self._opacity_slider.setValue(int(round(cfg.opacity * 100)))
 
         self._update_llm_visibility()
+
+    def _on_sync_toggled(self, checked: bool) -> None:
+        self._en_size_spin.setEnabled(not checked)
+        if checked:
+            self._en_size_spin.setValue(self._zh_size_spin.value())
+
+    def _on_zh_size_changed(self, value: int) -> None:
+        if self._sync_font_check.isChecked():
+            self._en_size_spin.setValue(value)
 
     def _apply_preset(self) -> None:
         key = self._preset_combo.currentData()
@@ -198,6 +210,9 @@ class SettingsDialog(QDialog):
 
     def result_config(self) -> AppConfig:
         device_idx: Optional[int] = self._device_combo.currentData()
+        sync = self._sync_font_check.isChecked()
+        zh_size = int(self._zh_size_spin.value())
+        en_size = zh_size if sync else int(self._en_size_spin.value())
         return replace(
             self._config,
             audio_device_index=device_idx,
@@ -208,8 +223,9 @@ class SettingsDialog(QDialog):
             llm_base_url=self._base_url_edit.text().strip(),
             llm_model=self._model_name_edit.text().strip(),
             llm_api_key=self._api_key_edit.text().strip(),
-            bilingual=self._bilingual_check.isChecked(),
-            zh_font_size=int(self._zh_size_spin.value()),
-            en_font_size=int(self._en_size_spin.value()),
+            display_mode=str(self._display_mode_combo.currentData()),
+            zh_font_size=zh_size,
+            en_font_size=en_size,
+            sync_font_size=sync,
             opacity=round(self._opacity_slider.value() / 100.0, 2),
         )

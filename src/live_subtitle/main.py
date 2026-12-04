@@ -54,7 +54,7 @@ class SubtitleController:
             on_toggle_visible=self.toggle_visible,
             on_toggle_lock=self.toggle_lock,
             on_toggle_running=self.toggle_running,
-            on_toggle_bilingual=self.toggle_bilingual,
+            on_set_display_mode=self.set_display_mode,
             on_open_settings=self.open_settings,
             on_quit=self.quit_app,
         )
@@ -68,7 +68,7 @@ class SubtitleController:
         self._bridge.error_received.connect(self._on_error_ui)
 
         self._overlay.toggle_running_requested.connect(self.toggle_running)
-        self._overlay.toggle_bilingual_requested.connect(self.toggle_bilingual)
+        self._overlay.display_mode_changed.connect(self.set_display_mode)
         self._overlay.toggle_lock_requested.connect(self.toggle_lock)
         self._overlay.open_settings_requested.connect(self.open_settings)
         self._overlay.quit_requested.connect(self.quit_app)
@@ -104,6 +104,7 @@ class SubtitleController:
                     sample_rate=16000,
                     interim_interval_sec=cfg.interim_interval_sec,
                     silence_duration_sec=cfg.silence_duration_sec,
+                    use_silero=True,
                 )
                 pipeline = SubtitlePipeline(
                     asr_engine=asr,
@@ -111,6 +112,7 @@ class SubtitleController:
                     vad_segmenter=vad,
                     on_subtitle=lambda ev: self._bridge.subtitle_received.emit(ev),
                     on_status=lambda msg: self._bridge.status_received.emit(msg),
+                    display_mode=cfg.display_mode,
                 )
                 pipeline.start_workers()
 
@@ -126,8 +128,12 @@ class SubtitleController:
                 self._running = True
 
                 dev_tag = asr.active_device.upper()
-                tr_tag = "LLM精译" if (cfg.translator_mode == "openai_compatible" and cfg.llm_api_key) else "免费翻译"
-                short_dev = dev.name[:24] + ("…" if len(dev.name) > 24 else "")
+                tr_tag = (
+                    "LLM精译"
+                    if (cfg.translator_mode == "openai_compatible" and cfg.llm_api_key)
+                    else "免费翻译"
+                )
+                short_dev = dev.name[:22] + ("…" if len(dev.name) > 22 else "")
                 self._bridge.status_received.emit(
                     f"● 监听中 · {cfg.asr_model} ({dev_tag}) · {tr_tag} · {short_dev}"
                 )
@@ -152,7 +158,7 @@ class SubtitleController:
         self._running = False
 
     def _on_subtitle_ui(self, event: SubtitleEvent) -> None:
-        self._overlay.set_subtitle(event.english, event.chinese, is_final=event.is_final)
+        self._overlay.handle_subtitle_event(event)
 
     def _on_error_ui(self, message: str) -> None:
         self._overlay.set_status(f"⚠ {message}")
@@ -197,9 +203,13 @@ class SubtitleController:
             self._overlay.set_status("○ 已暂停监听")
         self._sync_ui_states()
 
-    def toggle_bilingual(self) -> None:
-        self._config.bilingual = not self._config.bilingual
+    def set_display_mode(self, mode: str) -> None:
+        if mode == self._config.display_mode:
+            return
+        self._config.display_mode = mode
         save_config(self._config, self._config_path)
+        if self._pipeline is not None:
+            self._pipeline.set_display_mode(mode)
         self._overlay.apply_config(self._config)
         self._sync_ui_states()
 
@@ -216,6 +226,8 @@ class SubtitleController:
             new_cfg = dialog.result_config()
             self._config = new_cfg
             save_config(new_cfg, self._config_path)
+            if self._pipeline is not None:
+                self._pipeline.set_display_mode(new_cfg.display_mode)
             self._overlay.apply_config(new_cfg)
             self._sync_ui_states()
 
@@ -236,7 +248,7 @@ class SubtitleController:
         self._tray.update_state(
             running=self._running,
             locked=self._locked,
-            bilingual=self._config.bilingual,
+            display_mode=self._config.display_mode,
         )
 
     def quit_app(self) -> None:
