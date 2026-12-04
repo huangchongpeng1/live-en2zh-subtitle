@@ -7,28 +7,66 @@ from live_subtitle.translator import (
 )
 
 
-def test_free_web_translator_uses_google_and_caches():
-    calls = 0
+def test_free_web_translator_uses_edge_primary_and_caches():
+    auth_calls = 0
+    tr_calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        assert "translate.googleapis.com" in str(request.url)
-        payload = [[["你好世界", "Hello world", None, None, 10]], None, "en"]
-        return httpx.Response(200, json=payload)
+        nonlocal auth_calls, tr_calls
+        url = str(request.url)
+        if "edge.microsoft.com/translate/auth" in url:
+            auth_calls += 1
+            return httpx.Response(200, text="fake.jwt.token")
+        if "api-edge.cognitive.microsofttranslator.com" in url:
+            tr_calls += 1
+            assert request.headers["Authorization"] == "Bearer fake.jwt.token"
+            return httpx.Response(
+                200,
+                json=[{"translations": [{"text": "你好世界", "to": "zh-Hans"}]}],
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     tr = FreeWebTranslator(client=client)
 
     assert tr.translate("Hello world") == "你好世界"
     assert tr.translate("Hello world") == "你好世界"
-    assert calls == 1  # second call served from cache
+    assert auth_calls == 1
+    assert tr_calls == 1  # second call served from cache
 
 
-def test_free_web_translator_falls_back_to_mymemory_on_google_failure():
+def test_free_web_translator_falls_back_and_cools_down_rate_limited_provider():
+    edge_calls = 0
+    google_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal edge_calls, google_calls
+        url = str(request.url)
+        if "edge.microsoft.com" in url or "microsofttranslator.com" in url:
+            edge_calls += 1
+            return httpx.Response(429, text="Too Many Requests")
+        if "translate.googleapis.com" in url:
+            google_calls += 1
+            return httpx.Response(
+                200,
+                json=[[["冷却测试成功", "Cooldown test", None, None, 10]], None, "en"],
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    tr = FreeWebTranslator(client=client, cooldown_sec=120.0)
+
+    assert tr.translate("First line") == "冷却测试成功"
+    assert tr.translate("Second line") == "冷却测试成功"
+    # Edge returned 429 on first line and should be skipped on second line due to cooldown
+    assert edge_calls == 1
+    assert google_calls == 2
+
+
+def test_free_web_translator_falls_back_to_mymemory_when_edge_and_google_fail():
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        if "translate.googleapis.com" in url:
+        if "edge.microsoft.com" in url or "translate.googleapis.com" in url:
             return httpx.Response(503, text="Service Unavailable")
         if "api.mymemory.translated.net" in url:
             return httpx.Response(200, json={"responseData": {"translatedText": "测试备用翻译"}})
@@ -78,7 +116,7 @@ def test_hybrid_translator_uses_free_for_interim_and_falls_back_on_429():
         def __init__(self):
             self.calls = 0
 
-        def translate(self, text: str, context=None) -> str:
+        def translate(self, text: str, context=None, is_final: bool = True) -> str:
             self.calls += 1
             return f"[FREE]{text}"
 
@@ -86,7 +124,7 @@ def test_hybrid_translator_uses_free_for_interim_and_falls_back_on_429():
         def __init__(self):
             self.calls = 0
 
-        def translate(self, text: str, context=None) -> str:
+        def translate(self, text: str, context=None, is_final: bool = True) -> str:
             self.calls += 1
             raise RuntimeError("429 Too Many Requests")
 
@@ -94,12 +132,10 @@ def test_hybrid_translator_uses_free_for_interim_and_falls_back_on_429():
     llm = FailingLLM()
     hybrid = HybridTranslator(free_translator=free, llm_translator=llm)
 
-    # Interim should NOT invoke LLM (saves quota)
     assert hybrid.translate("partial text", is_final=False) == "[FREE]partial text"
     assert llm.calls == 0
     assert free.calls == 1
 
-    # Final invokes LLM, then falls back cleanly to free on 429
     assert hybrid.translate("final text", is_final=True) == "[FREE]final text"
     assert llm.calls == 1
     assert free.calls == 2
