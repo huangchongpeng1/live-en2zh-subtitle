@@ -42,6 +42,49 @@ def _make_shadow(blur: float = 8.0, offset_y: float = 1.2) -> QGraphicsDropShado
     return effect
 
 
+def _fit_tail_to_height(label: QLabel, text: str, max_height: int, width_hint: int) -> str:
+    """Keep the newest tail of `text` so wrapped lines never overflow and get vertically clipped."""
+    if not text:
+        return ""
+    avail_w = max(240, width_hint)
+    fm = QFontMetrics(label.font())
+    flags = int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap)
+
+    def _height_of(candidate: str) -> int:
+        return fm.boundingRect(0, 0, avail_w, 10000, flags, candidate).height()
+
+    if _height_of(text) <= max_height:
+        return text
+
+    # Space-delimited (English): drop oldest words from the front via binary search
+    if " " in text:
+        words = text.split()
+        lo, hi = 1, len(words) - 1
+        best = words[-1]
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = "…" + " ".join(words[mid:])
+            if _height_of(cand) <= max_height:
+                best = cand
+                hi = mid - 1
+            else:
+                lo = mid + 1
+        return best
+
+    # Character-delimited (Chinese): drop oldest characters from the front via binary search
+    lo, hi = 1, len(text) - 1
+    best = text[-1:]
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = "…" + text[mid:]
+        if _height_of(cand) <= max_height:
+            best = cand
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    return best
+
+
 class SubtitleOverlay(QWidget):
     toggle_running_requested = Signal()
     display_mode_changed = Signal(str)  # "bilingual" | "en_only" | "zh_only"
@@ -180,25 +223,25 @@ class SubtitleOverlay(QWidget):
 
         root.addWidget(self._toolbar)
 
-        # Previous English line (shown in en_only mode for 2-line YouTube rolling look)
+        # Previous completed English sentence (smaller font + full 2-line room, bottom-aligned cleanly above current line)
         self._prev_en_label = QLabel("", self)
-        self._prev_en_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._prev_en_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
         self._prev_en_label.setWordWrap(True)
         self._prev_en_label.setTextFormat(Qt.TextFormat.PlainText)
         self._prev_en_label.setGraphicsEffect(_make_shadow(blur=6.0, offset_y=1.0))
         root.addWidget(self._prev_en_label)
 
-        # Current English line (left-aligned, word-by-word pop-in)
+        # Current English line (left-aligned, top-anchored so top/bottom never clips)
         self._en_label = QLabel("", self)
-        self._en_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._en_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._en_label.setWordWrap(True)
         self._en_label.setTextFormat(Qt.TextFormat.PlainText)
         self._en_label.setGraphicsEffect(_make_shadow(blur=8.0, offset_y=1.2))
         root.addWidget(self._en_label)
 
-        # Chinese line (left-aligned, same size as English by default, calm update)
+        # Chinese line (left-aligned, same size as English by default, top-anchored)
         self._zh_label = QLabel("播放英文视频即可实时出字幕（悬停可切换 双语/英语/中文 或拖动）", self)
-        self._zh_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._zh_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._zh_label.setWordWrap(True)
         self._zh_label.setTextFormat(Qt.TextFormat.PlainText)
         self._zh_label.setGraphicsEffect(_make_shadow(blur=10.0, offset_y=1.2))
@@ -213,10 +256,15 @@ class SubtitleOverlay(QWidget):
         for btn in (self._btn_run, self._btn_lock, self._btn_settings, self._btn_close):
             btn.setVisible(visible)
 
+    def _content_width(self) -> int:
+        return max(320, self.width() - 38)
+
     def _apply_fixed_height(self) -> None:
-        """Compute a rock-solid height from font metrics so the overlay never jumps up and down."""
+        """Compute generous fixed heights from font metrics so text never clips or jumps."""
+        prev_fm = QFontMetrics(self._prev_en_label.font())
         en_fm = QFontMetrics(self._en_label.font())
         zh_fm = QFontMetrics(self._zh_label.font())
+        prev_line_h = prev_fm.lineSpacing()
         en_line_h = en_fm.lineSpacing()
         zh_line_h = zh_fm.lineSpacing()
 
@@ -225,8 +273,8 @@ class SubtitleOverlay(QWidget):
             self._prev_en_label.setVisible(False)
             self._en_label.setVisible(True)
             self._zh_label.setVisible(True)
-            en_box_h = int(en_line_h * 2.15)
-            zh_box_h = int(zh_line_h * 2.15)
+            en_box_h = int(en_line_h * 2.35) + 4
+            zh_box_h = int(zh_line_h * 2.35) + 4
             self._en_label.setFixedHeight(en_box_h)
             self._zh_label.setFixedHeight(zh_box_h)
             total_h = 26 + 20 + 12 + en_box_h + zh_box_h
@@ -234,16 +282,17 @@ class SubtitleOverlay(QWidget):
             self._prev_en_label.setVisible(True)
             self._en_label.setVisible(True)
             self._zh_label.setVisible(False)
-            prev_h = int(en_line_h * 1.25)
-            curr_h = int(en_line_h * 2.15)
+            # Expanded 2 full lines for the slightly smaller previous sentence + 2.35 lines for active sentence
+            prev_h = int(prev_line_h * 2.25) + 4
+            curr_h = int(en_line_h * 2.35) + 4
             self._prev_en_label.setFixedHeight(prev_h)
             self._en_label.setFixedHeight(curr_h)
-            total_h = 26 + 20 + 12 + prev_h + curr_h
+            total_h = 26 + 20 + 14 + prev_h + curr_h
         else:  # zh_only
             self._prev_en_label.setVisible(False)
             self._en_label.setVisible(False)
             self._zh_label.setVisible(True)
-            zh_box_h = int(zh_line_h * 2.25)
+            zh_box_h = int(zh_line_h * 2.45) + 4
             self._zh_label.setFixedHeight(zh_box_h)
             total_h = 26 + 20 + 8 + zh_box_h
 
@@ -257,9 +306,13 @@ class SubtitleOverlay(QWidget):
         self._config = config
         self.resize(config.window_width, self.height())
 
+        # Completed previous English line uses a slightly smaller font (~78%) so current line stands out clearly
+        prev_pt = max(12, int(round(config.en_font_size * 0.78)))
+        prev_font = QFont("Segoe UI", prev_pt, QFont.Weight.Normal)
+        self._prev_en_label.setFont(prev_font)
+        self._prev_en_label.setStyleSheet("color: #94A3B8;")
+
         en_font = QFont("Segoe UI", config.en_font_size, QFont.Weight.DemiBold)
-        self._prev_en_label.setFont(en_font)
-        self._prev_en_label.setStyleSheet("color: #CBD5E1;")
         self._en_label.setFont(en_font)
         self._en_label.setStyleSheet("color: #F8FAFC;")
 
@@ -272,10 +325,12 @@ class SubtitleOverlay(QWidget):
                 self._btn_style_active if mode_key == config.display_mode else self._btn_style_normal
             )
 
+        self._apply_fixed_height()
+        self._render_all_text()
+
         if config.display_mode == "en_only" and not self._en_label.text():
             self._en_label.setText("Play an English video to see live subtitles...")
 
-        self._apply_fixed_height()
         self.update()
 
     def _restore_position(self, config: AppConfig) -> None:
@@ -298,15 +353,15 @@ class SubtitleOverlay(QWidget):
             self._update_english_stream(event.utterance_id, event.english, is_final=event.is_final)
             return
 
-        # stage == "translated": calmly update Chinese line without disturbing live English
         if event.utterance_id < self._zh_utterance_id:
             return
         self._zh_utterance_id = event.utterance_id
         if event.chinese:
             self._zh_text = event.chinese
-            self._zh_label.setText(self._zh_text)
+            self._render_chinese_text()
         elif not self._zh_text and event.english:
-            self._zh_label.setText(event.english)
+            self._zh_text = event.english
+            self._render_chinese_text()
 
     def _update_english_stream(self, utterance_id: int, text: str, *, is_final: bool) -> None:
         words = text.strip().split()
@@ -314,26 +369,22 @@ class SubtitleOverlay(QWidget):
             return
 
         if utterance_id != self._en_utterance_id:
-            # Move completed previous English sentence up to the rolling top line (used in en_only mode)
             if self._en_target_words:
                 self._prev_en_line = " ".join(self._en_target_words)
-                self._prev_en_label.setText(self._prev_en_line)
+                self._render_prev_english_text()
             self._en_utterance_id = utterance_id
             self._en_displayed_words = []
             self._en_target_words = list(words)
-            # Show the first 1-2 words immediately, then smoothly pop remaining words
             self._tick_word_reveal()
             if len(self._en_displayed_words) < len(self._en_target_words):
                 self._word_timer.start()
             return
 
-        # Same utterance: monotonically extend target words (never delete displayed prefix)
         if len(words) > len(self._en_target_words):
             self._en_target_words = list(words)
             if not self._word_timer.isActive():
                 self._word_timer.start()
         elif is_final and words:
-            # Final pass may polish punctuation on the last word
             self._en_target_words = list(words)
             if len(self._en_displayed_words) >= len(self._en_target_words):
                 self._en_displayed_words = list(self._en_target_words)
@@ -347,7 +398,6 @@ class SubtitleOverlay(QWidget):
             self._word_timer.stop()
             return
 
-        # Pop 1 word per tick normally (YouTube style); speed up gently if backlog > 5 words
         step = 1 if remaining <= 5 else 2
         next_len = min(len(self._en_target_words), len(self._en_displayed_words) + step)
         self._en_displayed_words = list(self._en_target_words[:next_len])
@@ -356,18 +406,52 @@ class SubtitleOverlay(QWidget):
         if len(self._en_displayed_words) >= len(self._en_target_words):
             self._word_timer.stop()
 
+    def _render_prev_english_text(self) -> None:
+        fitted = _fit_tail_to_height(
+            self._prev_en_label,
+            self._prev_en_line,
+            max(20, self._prev_en_label.height() - 4),
+            self._content_width(),
+        )
+        self._prev_en_label.setText(fitted)
+
     def _render_english_text(self) -> None:
-        self._en_label.setText(" ".join(self._en_displayed_words))
+        raw = " ".join(self._en_displayed_words)
+        fitted = _fit_tail_to_height(
+            self._en_label,
+            raw,
+            max(20, self._en_label.height() - 4),
+            self._content_width(),
+        )
+        self._en_label.setText(fitted)
+
+    def _render_chinese_text(self) -> None:
+        if not self._zh_text:
+            return
+        fitted = _fit_tail_to_height(
+            self._zh_label,
+            self._zh_text,
+            max(20, self._zh_label.height() - 4),
+            self._content_width(),
+        )
+        self._zh_label.setText(fitted)
+
+    def _render_all_text(self) -> None:
+        if self._prev_en_line:
+            self._render_prev_english_text()
+        if self._en_displayed_words:
+            self._render_english_text()
+        if self._zh_text:
+            self._render_chinese_text()
 
     def set_subtitle(self, english: str, chinese: str, *, is_final: bool) -> None:
-        """Convenience helper for smoke tests and direct display."""
         if english:
             self._en_target_words = english.split()
             self._en_displayed_words = list(self._en_target_words)
-            self._en_label.setText(english)
+            self._render_english_text()
         if chinese:
             self._zh_text = chinese
-            self._zh_label.setText(chinese)
+            self._render_chinese_text()
 
     def set_status(self, text: str) -> None:
         self._persistent_status = text
@@ -476,6 +560,7 @@ class SubtitleOverlay(QWidget):
                 new_w = max(self.minimumWidth(), min(self.maximumWidth(), geo.width() - dx))
                 new_x = geo.x() + (geo.width() - new_w)
                 self.setGeometry(new_x, geo.y(), new_w, geo.height())
+            self._render_all_text()
             event.accept()
             return
 
