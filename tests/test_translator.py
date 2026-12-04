@@ -1,0 +1,105 @@
+import httpx
+
+from live_subtitle.translator import (
+    FreeWebTranslator,
+    HybridTranslator,
+    OpenAICompatibleTranslator,
+)
+
+
+def test_free_web_translator_uses_google_and_caches():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert "translate.googleapis.com" in str(request.url)
+        payload = [[["你好世界", "Hello world", None, None, 10]], None, "en"]
+        return httpx.Response(200, json=payload)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    tr = FreeWebTranslator(client=client)
+
+    assert tr.translate("Hello world") == "你好世界"
+    assert tr.translate("Hello world") == "你好世界"
+    assert calls == 1  # second call served from cache
+
+
+def test_free_web_translator_falls_back_to_mymemory_on_google_failure():
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "translate.googleapis.com" in url:
+            return httpx.Response(503, text="Service Unavailable")
+        if "api.mymemory.translated.net" in url:
+            return httpx.Response(200, json={"responseData": {"translatedText": "测试备用翻译"}})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    tr = FreeWebTranslator(client=client)
+
+    assert tr.translate("Testing fallback translation") == "测试备用翻译"
+
+
+def test_openai_compatible_translator_sends_context_and_parses_content():
+    captured_body = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal captured_body
+        import json
+
+        captured_body = json.loads(request.content.decode("utf-8"))
+        assert request.headers["Authorization"] == "Bearer sk-test"
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "让我们直接开始今天的评测。"}}]},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    tr = OpenAICompatibleTranslator(
+        api_key="sk-test",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        model="gemini-2.5-flash",
+        client=client,
+    )
+
+    out = tr.translate(
+        "Let's jump right into today's review.",
+        context=[("Hey everyone!", "大家好！")],
+    )
+    assert out == "让我们直接开始今天的评测。"
+    assert captured_body["model"] == "gemini-2.5-flash"
+    user_msg = captured_body["messages"][-1]["content"]
+    assert "Hey everyone!" in user_msg
+    assert "Let's jump right into today's review." in user_msg
+
+
+def test_hybrid_translator_uses_free_for_interim_and_falls_back_on_429():
+    class FakeFree:
+        def __init__(self):
+            self.calls = 0
+
+        def translate(self, text: str, context=None) -> str:
+            self.calls += 1
+            return f"[FREE]{text}"
+
+    class FailingLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def translate(self, text: str, context=None) -> str:
+            self.calls += 1
+            raise RuntimeError("429 Too Many Requests")
+
+    free = FakeFree()
+    llm = FailingLLM()
+    hybrid = HybridTranslator(free_translator=free, llm_translator=llm)
+
+    # Interim should NOT invoke LLM (saves quota)
+    assert hybrid.translate("partial text", is_final=False) == "[FREE]partial text"
+    assert llm.calls == 0
+    assert free.calls == 1
+
+    # Final invokes LLM, then falls back cleanly to free on 429
+    assert hybrid.translate("final text", is_final=True) == "[FREE]final text"
+    assert llm.calls == 1
+    assert free.calls == 2
