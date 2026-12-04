@@ -54,6 +54,7 @@ class AppConfig:
     window_x: Optional[int] = None
     window_y: Optional[int] = None
     window_width: int = 860
+    window_height: Optional[int] = None
     interim_interval_sec: float = 0.45
     silence_duration_sec: float = 0.48
 

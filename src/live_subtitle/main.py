@@ -73,6 +73,7 @@ class SubtitleController:
         self._overlay.open_settings_requested.connect(self.open_settings)
         self._overlay.quit_requested.connect(self.quit_app)
         self._overlay.geometry_changed.connect(self._on_geometry_changed)
+        self._overlay.font_size_changed.connect(self._on_font_size_changed)
 
     def start(self) -> None:
         self._app.installNativeEventFilter(self._hotkey)
@@ -164,11 +165,18 @@ class SubtitleController:
         self._overlay.set_status(f"⚠ {message}")
         self._sync_ui_states()
 
-    def _on_geometry_changed(self, x: int, y: int, width: int) -> None:
+    def _on_geometry_changed(self, x: int, y: int, width: int, height: int) -> None:
         self._config.window_x = x
         self._config.window_y = y
         self._config.window_width = width
+        self._config.window_height = height
         save_config(self._config, self._config_path)
+
+    def _on_font_size_changed(self, en_size: int, zh_size: int) -> None:
+        self._config.en_font_size = en_size
+        self._config.zh_font_size = zh_size
+        save_config(self._config, self._config_path)
+        self._overlay.apply_config(self._config, preserve_user_height=True)
 
     def toggle_visible(self) -> None:
         if self._overlay.isVisible():

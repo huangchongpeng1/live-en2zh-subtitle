@@ -32,6 +32,7 @@ def test_save_and_load_config_roundtrip(tmp_path: Path):
         window_x=240,
         window_y=820,
         window_width=960,
+        window_height=260,
     )
     save_config(cfg, path)
     loaded = load_config(path)
